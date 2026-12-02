@@ -94,11 +94,9 @@ def accuracy_metric(outputs, targets):
     if isinstance(outputs, dict) and 'logits' in outputs:
         outputs = outputs['logits']
     _, predicted = torch.max(outputs, 1)
-    correct = (predicted == targets).sum().item()
-    total = targets.size(0)
-    acc = correct / total if total > 0 else 0.0
+    # Returned as a 0-d tensor (no host sync); the Trainer converts and prints it
+    acc = (predicted == targets).float().mean()
 
-    print(f'acc: {acc}')
     return acc, 'accuracy'
 
 
@@ -114,11 +112,8 @@ def topk_accuracy_metric(outputs, targets, k=5):
     targets_expanded = targets.unsqueeze(1).expand_as(predicted_topk)
     
     # Check if true label is in top-5 predictions
-    correct = (predicted_topk == targets_expanded).any(dim=1).sum().item()
-    total = targets.size(0)
-    topk_acc = correct / total if total > 0 else 0.0
+    topk_acc = (predicted_topk == targets_expanded).any(dim=1).float().mean()
     
-    print(f'top{k}_acc: {topk_acc}')
     return topk_acc, f'top{k}_accuracy'
 
 def main():

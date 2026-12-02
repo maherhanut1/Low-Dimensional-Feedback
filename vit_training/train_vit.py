@@ -113,12 +113,9 @@ def accuracy_metric(outputs, targets):
     if isinstance(outputs, dict) and 'logits' in outputs:
         outputs = outputs['logits']
     _, predicted = torch.max(outputs, 1)
-    correct = (predicted == targets).sum().item()
-    total = targets.size(0)
-    acc = correct / total if total > 0 else 0.0
+    # Returned as a 0-d tensor (no host sync); the Trainer converts and prints it
+    acc = (predicted == targets).float().mean()
 
-    if int(os.environ.get('RANK', '0')) == 0:
-        print(f'acc: {acc}')
     return acc, 'accuracy'
 
 
@@ -134,12 +131,8 @@ def topk_accuracy_metric(outputs, targets, k=5):
     targets_expanded = targets.unsqueeze(1).expand_as(predicted_topk)
     
     # Check if true label is in top-5 predictions
-    correct = (predicted_topk == targets_expanded).any(dim=1).sum().item()
-    total = targets.size(0)
-    topk_acc = correct / total if total > 0 else 0.0
+    topk_acc = (predicted_topk == targets_expanded).any(dim=1).float().mean()
     
-    if int(os.environ.get('RANK', '0')) == 0:
-        print(f'top{k}_acc: {topk_acc}')
     return topk_acc, f'top{k}_accuracy'
 
 def main():
@@ -259,7 +252,6 @@ def train_worker(rank, world_size, gpu_ids, config):
     # Each GPU sees batch_size samples per step → effective batch = world_size * batch_size
     # (equivalent to single-GPU training with world_size * batch_size)
     train_sampler = None
-    eval_train_loader = train_loader  # full train set for logging (sharded across ranks in DDP)
     if is_ddp:
         # Divide workers evenly across processes to keep total CPU/IO load the same as single-GPU
         workers_per_proc = max(1, train_loader.num_workers // world_size)
@@ -274,19 +266,11 @@ def train_worker(rank, world_size, gpu_ids, config):
             prefetch_factor=4,        # prefetch more to keep GPU fed despite fewer workers
             persistent_workers=True,
         )
-        # Evaluation loaders are sharded across ALL ranks (each rank evaluates 1/world_size
+        # The test loader is sharded across ALL ranks (each rank evaluates 1/world_size
         # of the set) and the Trainer all-reduces loss/metrics. This keeps every rank's
         # per-epoch eval workload identical, so no rank stalls the DDP gradient all-reduce
-        # long enough to trip the NCCL watchdog timeout.
-        eval_train_sampler = DistributedSampler(
-            train_loader.dataset, num_replicas=world_size, rank=rank, shuffle=False, drop_last=False)
-        eval_train_loader = DataLoader(
-            train_loader.dataset,
-            batch_size=batch_size,
-            sampler=eval_train_sampler,
-            num_workers=workers_per_proc,
-            pin_memory=True,
-        )
+        # long enough to trip the NCCL watchdog timeout. Train loss/metrics are accumulated
+        # during the epoch and all-reduced, so there is no separate pass over the train set.
         test_sampler = DistributedSampler(
             test_loader.dataset, num_replicas=world_size, rank=rank, shuffle=False, drop_last=False)
         test_loader = DataLoader(
@@ -442,7 +426,6 @@ def train_worker(rank, world_size, gpu_ids, config):
         ema_decay=ema_decay,
         rank=rank,
         train_sampler=train_sampler,
-        eval_train_loader=eval_train_loader,
     )
     trainer.train()
 

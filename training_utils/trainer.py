@@ -27,8 +27,7 @@ class Trainer:
 				 mixup_cutmix_fn = None,
 				 ema_decay: Optional[float] = None,
 				 rank: int = 0,
-				 train_sampler = None,
-				 eval_train_loader = None):
+				 train_sampler = None):
 		self.device = device if device is not None else (torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
 		self.model = model.to(self.device)
 		self.optimizers = optimizers
@@ -48,9 +47,6 @@ class Trainer:
 		self.mixup_cutmix_fn = mixup_cutmix_fn
 		self.rank = rank
 		self.train_sampler = train_sampler
-		# Use a dedicated full-dataset loader for train logging (important in DDP where
-		# train_loader only covers one shard). Falls back to train_loader for single-GPU.
-		self.eval_train_loader = eval_train_loader if eval_train_loader is not None else train_loader
 		# EMA setup — only active when ema_decay is provided
 		self.ema_decay = ema_decay
 		if ema_decay is not None:
@@ -74,6 +70,8 @@ class Trainer:
 				self.train_sampler.set_epoch(epoch)
 			print(f"Epoch {epoch+1}/{self.num_epochs}")
 			self.model.train()
+			# Running train loss/metrics, summed over samples on-device (no per-batch sync)
+			train_acc = self._new_train_accumulator()
 			pbar = tqdm(enumerate(self.train_loader), total=num_batches, desc=f"Epoch {epoch+1}")
 			for batch_idx, batch in pbar:
 				inputs, targets = batch
@@ -91,6 +89,7 @@ class Trainer:
 					total_loss = 0.0
 					for loss_fn, weight in self.loss_fns:
 						total_loss = total_loss + weight * loss_fn(outputs, targets)
+				self._accumulate_train_stats(train_acc, outputs, targets, total_loss)
 				total_loss.backward()
 				if self.grad_clip is not None:
 					torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
@@ -111,15 +110,15 @@ class Trainer:
 						for fn in self.model_modify_fns:
 							fn(self)
 				pbar.set_postfix({'loss': total_loss.item() if hasattr(total_loss, 'item') else total_loss})
-			# End of epoch: ALL ranks evaluate (keeps them in sync), only rank 0 logs
-			self.log_tensorboard(epoch)
+			# End of epoch: ALL ranks reduce train stats and evaluate the test set
+			# (keeps them in sync), only rank 0 logs
+			train_stats = self._finalize_train_stats(train_acc)
+			self.log_tensorboard(epoch, train_stats)
 			if self.rank == 0 and (epoch + 1) % 50 == 0:
 				self.save_checkpoint(epoch)
-				
-				
+
 		print(f"Training complete: {self.num_epochs} epochs, {total_iterations} iterations.")
-		# Final evaluation after all epochs — all ranks participate, rank 0 saves
-		self.log_tensorboard(self.num_epochs-1)
+		# The last epoch was already evaluated and logged inside the loop
 		if self.rank == 0:
 			self.save_checkpoint(self.num_epochs-1)
 			self.writer.flush()
@@ -136,9 +135,49 @@ class Trainer:
 		path = os.path.join(self.checkpoint_dir, f'checkpoint_{iteration}.pt')
 		torch.save(checkpoint, path)
 
-	def log_tensorboard(self, iteration):
-		# All ranks run eval on their shard of each loader and all-reduce the results;
-		# only rank 0 writes to TensorBoard
+	def _new_train_accumulator(self):
+		return {'loss': torch.zeros((), dtype=torch.float64, device=self.device),
+				'samples': torch.zeros((), dtype=torch.float64, device=self.device),
+				'metrics': {}}
+
+	@torch.no_grad()
+	def _accumulate_train_stats(self, acc, outputs, targets, loss):
+		"""Add one training batch's loss and metrics (sample-weighted) to the accumulator.
+
+		Everything stays on the GPU, so this adds no host sync. Under Mixup/CutMix the
+		targets are soft (B, C); metrics use the dominant label (argmax)."""
+		if isinstance(outputs, dict) and 'logits' in outputs:
+			outputs = outputs['logits']
+		outputs = outputs.detach()
+		hard_targets = targets.argmax(dim=-1) if targets.dim() > 1 else targets
+		n = hard_targets.size(0)
+		acc['loss'] += loss.detach().double() * n
+		acc['samples'] += n
+		for metric_fn in self.metrics:
+			try:
+				value, name = metric_fn(outputs, hard_targets)
+			except TypeError:
+				continue  # loader-based metric, cannot be accumulated per batch
+			value = torch.as_tensor(value, dtype=torch.float64, device=self.device)
+			if name not in acc['metrics']:
+				acc['metrics'][name] = torch.zeros((), dtype=torch.float64, device=self.device)
+			acc['metrics'][name] += value * n
+
+	def _finalize_train_stats(self, acc):
+		"""Turn summed train stats into epoch averages, summed over ranks in DDP."""
+		names = list(acc['metrics'].keys())
+		t = torch.stack([acc['loss'], acc['samples']] + [acc['metrics'][n] for n in names])
+		if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+			dist.all_reduce(t, op=dist.ReduceOp.SUM)
+		t = t.tolist()
+		samples = max(t[1], 1.0)
+		return {'total_loss': t[0] / samples,
+				'metrics': {n: t[2 + i] / samples for i, n in enumerate(names)}}
+
+	def log_tensorboard(self, iteration, train_stats=None):
+		# All ranks run eval on their shard of the test loader and all-reduce the results;
+		# only rank 0 writes to TensorBoard. Train stats are the running averages
+		# accumulated during the epoch (no extra pass over the training set).
 
 		# Log learning rate
 		if self.rank == 0 and self.optimizers:
@@ -151,6 +190,8 @@ class Trainer:
 			for name, value in eval_metrics['metrics'].items():
 				self.writer.add_scalar(f'eval/metric_{name}', value, iteration)
 			self.writer.add_scalar('eval/total_loss', eval_metrics['total_loss'], iteration)
+			print(f"[eval]  loss: {eval_metrics['total_loss']:.4f} "
+				  + " ".join(f"{n}: {v:.4f}" for n, v in eval_metrics['metrics'].items()))
 
 		# Log EMA metrics on test data (only when EMA is enabled)
 		if self.ema_model is not None:
@@ -160,12 +201,13 @@ class Trainer:
 					self.writer.add_scalar(f'eval_ema/metric_{name}', value, iteration)
 				self.writer.add_scalar('eval_ema/total_loss', ema_eval_metrics['total_loss'], iteration)
 
-		# Log metrics and loss on training data
-		train_metrics = self._compute_metrics_and_loss(self.eval_train_loader)
-		if self.rank == 0:
-			for name, value in train_metrics['metrics'].items():
+		# Log running train loss and metrics accumulated over the epoch
+		if train_stats is not None and self.rank == 0:
+			for name, value in train_stats['metrics'].items():
 				self.writer.add_scalar(f'train/metric_{name}', value, iteration)
-			self.writer.add_scalar('train/total_loss', train_metrics['total_loss'], iteration)
+			self.writer.add_scalar('train/total_loss', train_stats['total_loss'], iteration)
+			print(f"[train] loss: {train_stats['total_loss']:.4f} "
+				  + " ".join(f"{n}: {v:.4f}" for n, v in train_stats['metrics'].items()))
 
 	def _compute_metrics_and_loss(self, loader, model=None):
 		eval_model = model if model is not None else self.model
@@ -203,7 +245,7 @@ class Trainer:
 				value, name = metric_fn(all_outputs, all_targets)
 			except TypeError:
 				value, name = metric_fn(loader, eval_model)
-			metrics_results[name] = value
+			metrics_results[name] = float(value)
 		# DDP: each rank evaluated its own shard of the loader; combine into global
 		# values. Metrics are per-sample averages, so a sample-weighted mean of the
 		# per-rank values is exact. Loss is averaged per batch.
