@@ -1,0 +1,37 @@
+# Retina/VVS CNN, grayscale CIFAR-10 — no forward bottleneck (32 channels); the retina -> VVS
+# connection sends its error back through a rank-4 pathway (backward-only bottleneck).
+# Other convs use full-rank (32) learned feedback, as in the original experiment.
+# Hyperparameters from train() in AFA/train_cifar.py.
+
+dataset: cifar10_gray
+model_name: retina_vvs
+log_name: LDFA_4
+seed: null
+
+batch_size: 64
+num_epochs: 120
+num_workers: 4
+optimizer: rmsprop
+learning_rate: 0.0001
+weight_decay: 0.00001
+lr_gamma: 0.98          # ExponentialLR, decayed once per epoch
+qp_lr: null             # lr of the feedback P, Q (null = learning_rate)
+qp_weight_decay: null   # (null = weight_decay)
+use_amp: false
+
+model:
+  input_channels: 1
+  bottleneck: 32
+  kernel_size: 9
+  dropout: 0.5
+  num_classes: 10
+
+feedback:
+  method: ldfa
+  rank: 4                # feedback rank at the retina -> VVS connection
+  other_conv_rank: 32     # rank of the other convs' feedback (null = standard backprop)
+  layer_options:
+    pq_init: svd          # svd: P @ Q starts as the best rank-r approximation of W | random
+    input_grad_clip: 1.0  # clamp the error sent backwards to [-1, 1] (as in the original layers)
+    gradient_clip: false
+  pq_reinit_every: null   # iterations between re-fitting P, Q to W by SVD (null = never)

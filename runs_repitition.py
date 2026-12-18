@@ -5,7 +5,7 @@ import argparse
 from pathlib import Path
 import tempfile
 
-def run_config_multiple_times(config_path, num_runs=5):
+def run_config_multiple_times(config_path, num_runs=5, script='vit_training/train_vit.py'):
     """Run a single config multiple times with different log names."""
     
     # Load the original config
@@ -29,7 +29,7 @@ def run_config_multiple_times(config_path, num_runs=5):
             
             # Run the training script
             result = subprocess.run([
-                'python', 'vit_training/train_vit.py',
+                'python', script,
                 '--config', temp_config_path
             ])
             
@@ -52,6 +52,8 @@ def main():
                        help='Number of times to run each config')
     parser.add_argument('--pattern', type=str, default='*.yaml',
                        help='Pattern to match config files')
+    parser.add_argument('--script', type=str, default='vit_training/train_vit.py',
+                       help='Training script to run with each config')
     
     args = parser.parse_args()
     
@@ -75,7 +77,7 @@ def main():
         print(f"Processing: {config_file.name}")
         print(f"{'='*60}")
         
-        run_config_multiple_times(config_file, args.num_runs)
+        run_config_multiple_times(config_file, args.num_runs, args.script)
     
     print("\nAll experiments completed!")
 

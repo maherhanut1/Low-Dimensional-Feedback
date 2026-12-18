@@ -216,6 +216,30 @@ def get_cifar10_loaders(batch_size=64, root='./data', num_workers=8):
     test_loader = DataLoader(test_set, batch_size=64, shuffle=False, num_workers=num_workers, pin_memory=True, prefetch_factor=2)
     return train_loader, test_loader
 
+def get_cifar10_grayscale_loaders(batch_size=64, root='./data', num_workers=4, test_num_workers=1):
+    """Grayscale CIFAR-10 used by the retina/VVS CNN experiments.
+
+    Same transforms and loaders as get_cifar_10_loader in the original AFA experiments
+    (train_cifar.py / train_cifar_DFA.py).
+    """
+    train_transform = transforms.Compose([
+        transforms.Grayscale(num_output_channels=1),
+        transforms.RandomHorizontalFlip(),
+        transforms.RandomRotation(10),
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,), (0.5,)),
+    ])
+    test_transform = transforms.Compose([
+        transforms.Grayscale(num_output_channels=1),
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,), (0.5,)),
+    ])
+    train_set = datasets.CIFAR10(root=root, train=True, download=True, transform=train_transform)
+    test_set = datasets.CIFAR10(root=root, train=False, download=True, transform=test_transform)
+    train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, num_workers=num_workers)
+    test_loader = DataLoader(test_set, batch_size=batch_size, shuffle=False, num_workers=test_num_workers)
+    return train_loader, test_loader
+
 def get_cifar100_loaders(batch_size=64, root='./data', num_workers=8, num_subset_classes=None):
     """
     Get CIFAR-100 data loaders, optionally with a subset of classes.

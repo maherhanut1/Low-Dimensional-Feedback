@@ -27,7 +27,9 @@ class Trainer:
 				 mixup_cutmix_fn = None,
 				 ema_decay: Optional[float] = None,
 				 rank: int = 0,
-				 train_sampler = None):
+				 train_sampler = None,
+				 save_optimizer_state: bool = True,
+				 checkpoint_every: int = 50):
 		self.device = device if device is not None else (torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
 		self.model = model.to(self.device)
 		self.optimizers = optimizers
@@ -36,9 +38,13 @@ class Trainer:
 		self.test_loader = test_loader
 		self.metrics = metrics
 		self.num_epochs = num_epochs
+		# Save a checkpoint every N epochs; 0 = only the final one
+		self.checkpoint_every = checkpoint_every
 		self.loss_fns = loss_fns
 		self.writer = SummaryWriter(log_dir=log_dir)
 		self.checkpoint_dir = checkpoint_dir
+		# False: checkpoints hold the weights only (for analysis; can't resume training from them)
+		self.save_optimizer_state = save_optimizer_state
 		self.model_modify_fns = model_modify_fns if model_modify_fns is not None else []
 		self.model_modify_iters = model_modify_iters
 		self.use_amp = use_amp and torch.cuda.is_available()
@@ -49,6 +55,8 @@ class Trainer:
 		self.train_sampler = train_sampler
 		# EMA setup — only active when ema_decay is provided
 		self.ema_decay = ema_decay
+		# Per-epoch eval results (list of {'epoch', 'total_loss', 'metrics'}), filled by log_tensorboard
+		self.eval_history = []
 		if ema_decay is not None:
 			# Unwrap torch.compile wrapper (_orig_mod) before deepcopying,
 			# so EMA parameters align 1-to-1 with the real nn.Module parameters
@@ -114,7 +122,7 @@ class Trainer:
 			# (keeps them in sync), only rank 0 logs
 			train_stats = self._finalize_train_stats(train_acc)
 			self.log_tensorboard(epoch, train_stats)
-			if self.rank == 0 and (epoch + 1) % 50 == 0:
+			if self.rank == 0 and self.checkpoint_every and (epoch + 1) % self.checkpoint_every == 0 and epoch + 1 < self.num_epochs:
 				self.save_checkpoint(epoch)
 
 		print(f"Training complete: {self.num_epochs} epochs, {total_iterations} iterations.")
@@ -127,9 +135,10 @@ class Trainer:
 	def save_checkpoint(self, iteration):
 		checkpoint = {
 			'model_state_dict': self.model.state_dict(),
-			'optimizer_state_dict': [opt.state_dict() for opt in self.optimizers],
 			'iteration': iteration
 		}
+		if self.save_optimizer_state:
+			checkpoint['optimizer_state_dict'] = [opt.state_dict() for opt in self.optimizers]
 		if self.ema_model is not None:
 			checkpoint['ema_model_state_dict'] = self.ema_model.state_dict()
 		path = os.path.join(self.checkpoint_dir, f'checkpoint_{iteration}.pt')
@@ -186,6 +195,7 @@ class Trainer:
 
 		# Log metrics and loss on evaluation (test) data
 		eval_metrics = self._compute_metrics_and_loss(self.test_loader)
+		self.eval_history.append({'epoch': iteration, **eval_metrics})
 		if self.rank == 0:
 			for name, value in eval_metrics['metrics'].items():
 				self.writer.add_scalar(f'eval/metric_{name}', value, iteration)

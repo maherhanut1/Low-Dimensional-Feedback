@@ -58,6 +58,7 @@ class LinearGrad(autograd.Function):
 class Linear(nn.Linear):
     def __init__(self, in_features: int, out_features: int, rank: int, bias: bool = True, layer_config: dict = None, update_P = True, update_Q = True, requires_gt = False) -> None:
         super(Linear, self).__init__(in_features, out_features, bias)
+        self.layer_config = layer_config or {}
 
         if "options" not in self.layer_config:
             self.layer_config["options"] = {
@@ -84,7 +85,7 @@ class Linear(nn.Linear):
             clip_value = self.options.get('clip_value', 10.0)
             for param in self.parameters():
                 if param.requires_grad:
-                    param.register_hook(lambda grad: torch.clamp(grad, -clip_value, clip_value))
+                    param.register_hook(lambda grad: torch.clamp(grad, -clip_value, clip_value) if grad is not None else None)
     
     
     def init_svd_approx(self, niter: int = 2):
